@@ -48,7 +48,7 @@ public static class DvsParser
 
         var blocks = ExtractAudioBlocks(buf, plugins);
         file.AudioBlocks.AddRange(blocks);
-        file.AudioSources.AddRange(BuildAudioSources(blocks, file.ChannelNames));
+        file.AudioSources.AddRange(BuildAudioSources(blocks, ReadAudioNames(buf, plugins, file.ChannelNames)));
         Stage($"Audio: {blocks.Count} blocks, {file.AudioSources.Count} sources");
 
         foreach (var fr in file.Frames)
@@ -502,14 +502,15 @@ public static class DvsParser
     {
         var times = new List<long>();
         long o = lo;
-        while (o + 36 <= hi)
+        int stride = lo + 4 <= hi && buf.U32(lo) == 2 ? 80 : 36;
+        while (o + stride <= hi)
         {
             ulong t = buf.U64(o + 8);
             var dt = FiletimeToUtc(t);
             if (dt is null || dt < new DateTime(2000, 1, 1) || dt > new DateTime(2040, 1, 1))
                 break;
-            times.Add((long)(t / 10.0));
-            o += 36;
+            times.Add((long)(t / 10));
+            o += stride;
         }
         return times;
     }
@@ -554,9 +555,38 @@ public static class DvsParser
         return (src, sampleRate, channels, bits, packets);
     }
 
+    private static List<string> ReadAudioNames(FileAccessor buf, List<PluginRecord> plugins, List<string> videoNames)
+    {
+        const int slotSize = 64;
+        const int videoTable = 784;
+        const int audioTable = videoTable + 32 * slotSize;
+        foreach (var plugin in plugins)
+        {
+            long start = plugin.Base;
+            long end = Math.Min(buf.Length, start + plugin.Size);
+            if (plugin.Marker != 1001 || start <= 0 || end - start < audioTable + slotSize ||
+                buf.U32(start) != 1002 || buf.U32(start + 4) != 352 || videoNames.Count == 0 ||
+                !buf.EqualsAt(start + videoTable, Encoding.ASCII.GetBytes(videoNames[0] + "\0")))
+                continue;
+
+            var names = new List<string>();
+            for (int i = 0; i < 32; i++)
+            {
+                long offset = start + audioTable + i * slotSize;
+                if (offset + slotSize > end) break;
+                int length = 0;
+                while (length < slotSize && buf.ReadByte(offset + length) != 0) length++;
+                names.Add(length > 0 && buf.AllPrintable(offset, length) ? buf.Ascii(offset, length) : "");
+            }
+            if (names.Any(name => name.Length > 0)) return names;
+        }
+        return videoNames;
+    }
     private static List<AudioSource> BuildAudioSources(List<AudioBlock> blocks, List<string> channelNames)
     {
         var dict = new SortedDictionary<int, AudioSource>();
+        var elapsedSamples = new Dictionary<int, long>();
+        byte[] silence20ms = { 0xf8, 0xff, 0xfe };
         foreach (var b in blocks)
         {
             if (!dict.TryGetValue(b.Src, out var src))
@@ -569,14 +599,33 @@ public static class DvsParser
                     Bits = b.Bits,
                 };
                 dict[b.Src] = src;
+                src.FirstTimeUs = b.StartUs;
+                elapsedSamples[b.Src] = 0;
             }
-            foreach (var p in b.Packets) src.Packets.Add(p);
+            long samples = elapsedSamples[b.Src];
+            if (src.FirstTimeUs > 0 && b.StartUs > src.FirstTimeUs)
+            {
+                long target = (b.StartUs - src.FirstTimeUs) * 48 / 1000;
+                long gap = target - samples;
+                if (gap > 24000 && gap / 960 < 4_320_000)
+                {
+                    long frames = (gap + 480) / 960;
+                    for (long i = 0; i < frames; i++) src.Packets.Add(silence20ms);
+                    samples += frames * 960;
+                }
+            }
+            foreach (var p in b.Packets)
+            {
+                src.Packets.Add(p);
+                samples += OggOpusWriter.PacketDuration48k(p);
+            }
+            elapsedSamples[b.Src] = samples;
             src.BlockCount++;
         }
         var list = dict.Values.ToList();
         foreach (var s in list)
         {
-            if (s.Src >= 0 && s.Src < channelNames.Count)
+            if (s.Src >= 0 && s.Src < channelNames.Count && channelNames[s.Src].Length > 0)
                 s.LinkedChannelName = channelNames[s.Src];
             s.FirstTimeUs = blocks.Where(b => b.Src == s.Src && b.StartUs > 0)
                                   .Select(b => b.StartUs)
