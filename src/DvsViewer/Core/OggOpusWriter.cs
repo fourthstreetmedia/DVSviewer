@@ -41,17 +41,17 @@ public static class OggOpusWriter
         return outStream.ToArray();
     }
 
-    private static int PacketDuration48k(byte[] packet)
+    internal static int PacketDuration48k(byte[] packet)
     {
         if (packet.Length == 0) return 960;
 
         int toc = packet[0];
         int config = toc >> 3;
         int frameDuration48k = config >= 16
-            ? 120 << (config & 3)                 // 2.5, 5, 10, or 20 ms
+            ? 120 << (config & 3)
             : config >= 12
-                ? ((config & 1) == 0 ? 480 : 960) // 10 or 20 ms
-                : (config & 3) switch             // 10, 20, 40, or 60 ms
+                ? ((config & 1) == 0 ? 480 : 960)
+                : (config & 3) switch
                 {
                     0 => 480,
                     1 => 960,
@@ -91,6 +91,7 @@ public static class OggOpusWriter
         w.Write("OpusTags"u8);
         w.Write((uint)8);
         w.Write("dvs_ext "u8);
+        w.Write(0u); 
         return ms.ToArray();
     }
 
